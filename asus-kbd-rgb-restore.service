@@ -1,0 +1,15 @@
+[Unit]
+Description=Restore ASUS keyboard RGB color on boot/resume
+After=multi-user.target
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/kbd-rgb restore
+# Retry after short delay — hidraw may not be ready immediately
+ExecStartPre=/usr/bin/sleep 1
+
+[Install]
+WantedBy=multi-user.target
+# Also restore after sleep/hibernate
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

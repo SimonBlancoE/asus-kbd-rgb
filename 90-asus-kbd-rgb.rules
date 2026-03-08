@@ -1,0 +1,4 @@
+# udev rule to allow non-root access to ASUS keyboard RGB HID device
+# Install: sudo cp 90-asus-kbd-rgb.rules /etc/udev/rules.d/
+# Reload: sudo udevadm control --reload-rules && sudo udevadm trigger
+KERNEL=="hidraw*", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="5570", MODE="0660", TAG+="uaccess"
