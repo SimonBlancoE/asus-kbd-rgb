@@ -22,7 +22,7 @@ Other ASUS laptops with I2C-HID LampArray keyboards may also work. Contributions
 
 ```bash
 # Clone the repository
-git clone https://git.simonblanco.xyz/octo/asus-kbd-rgb.git
+git clone https://github.com/SimonBlancoE/asus-kbd-rgb.git
 cd asus-kbd-rgb
 
 # Install the script
