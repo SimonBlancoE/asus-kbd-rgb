@@ -25,13 +25,25 @@ Other ASUS laptops with I2C-HID LampArray keyboards may also work. Contributions
 git clone https://github.com/SimonBlancoE/asus-kbd-rgb.git
 cd asus-kbd-rgb
 
-# Install the script
-sudo cp kbd-rgb.py /usr/local/bin/kbd-rgb
-sudo chmod +x /usr/local/bin/kbd-rgb
+# Install binary + udev rule (recommended, one command)
+./install.sh
+# Or with auto-restore service:
+./install.sh --with-service
+```
 
-# Install udev rule (allows using kbd-rgb without sudo)
-sudo kbd-rgb setup
-# Log out and back in for the rule to take effect
+What this installs:
+- `/usr/local/bin/kbd-rgb`
+- `/etc/udev/rules.d/90-asus-kbd-rgb.rules`
+- Optional: `/etc/systemd/system/asus-kbd-rgb-restore.service` (`--with-service`)
+
+Then log out and back in (or reboot) once so udev permissions apply.
+
+### Uninstall
+
+```bash
+./uninstall.sh
+# Or also remove/disable systemd restore service:
+./uninstall.sh --with-service
 ```
 
 ## Usage
@@ -87,26 +99,18 @@ Colors are saved to `~/.config/asus-kbd-rgb/config.json`.
 The keyboard resets to its default color on every boot and after suspend/hibernate. To automatically restore your saved color:
 
 ```bash
-# Save your preferred color first
-kbd-rgb set '#ff6600' --save
+# Install service (if not already done with --with-service)
+sudo kbd-rgb install --with-service
 
-# Install and enable the systemd service
-sudo cp asus-kbd-rgb-restore.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable asus-kbd-rgb-restore.service
+# Save preferred color in root config (service runs as root)
+sudo kbd-rgb set '#ff6600' --save
 ```
-
-> **Note:** The systemd service runs as root, so it reads from root's config. Either run `sudo kbd-rgb set ... --save` once, or copy your config:
-> ```bash
-> sudo mkdir -p /root/.config/asus-kbd-rgb
-> sudo cp ~/.config/asus-kbd-rgb/config.json /root/.config/asus-kbd-rgb/
-> ```
 
 ## Permissions
 
 By default, `/dev/hidrawN` devices require root access. There are two options:
 
-1. **udev rule (recommended):** Run `sudo kbd-rgb setup` to install a udev rule that grants access to logged-in users via `uaccess`. Log out and back in after installing.
+1. **udev rule (recommended):** Run `sudo kbd-rgb install` to install a udev rule that grants access to logged-in users via `uaccess`. Log out and back in after installing.
 
 2. **sudo:** Just prefix commands with `sudo`.
 
@@ -129,7 +133,7 @@ No custom kernel modules or EC access required. Works with Secure Boot enabled.
 - Make sure `hid-generic` is loaded: `lsmod | grep hid_generic`
 
 **"Permission denied"**
-- Run `sudo kbd-rgb setup` to install the udev rule, then log out and back in
+- Run `sudo kbd-rgb install` to install the udev rule, then log out and back in
 - Or use `sudo kbd-rgb ...`
 
 **Color resets after suspend**

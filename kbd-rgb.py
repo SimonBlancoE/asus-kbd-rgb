@@ -16,11 +16,14 @@ Usage:
     kbd-rgb save [NAME]            Save current color as default (or named preset)
     kbd-rgb restore [NAME]         Restore saved color (default or named preset)
     kbd-rgb presets                List saved presets
-    kbd-rgb setup                  Install udev rule for non-root access
+    kbd-rgb install                Install binary + udev rule system-wide
+    kbd-rgb uninstall              Remove installed files
+    kbd-rgb setup                  Deprecated alias for 'install'
 """
 
 import argparse
 import fcntl
+import shutil
 import json
 import os
 import re
@@ -68,6 +71,28 @@ COLORS = {
 _xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
 CONFIG_DIR = Path(_xdg if _xdg else Path.home() / ".config") / "asus-kbd-rgb"
 CONFIG_FILE = CONFIG_DIR / "config.json"
+
+INSTALL_PATH = Path("/usr/local/bin/kbd-rgb")
+LEGACY_INSTALL_PATH = Path("/usr/bin/kbd-rgb")
+RULE_PATH = Path("/etc/udev/rules.d/90-asus-kbd-rgb.rules")
+SERVICE_PATH = Path("/etc/systemd/system/asus-kbd-rgb-restore.service")
+
+SERVICE_CONTENT = """[Unit]
+Description=Restore ASUS keyboard RGB color on boot/resume
+After=multi-user.target
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/kbd-rgb restore
+# Retry after short delay — hidraw may not be ready immediately
+ExecStartPre=/usr/bin/sleep 1
+
+[Install]
+WantedBy=multi-user.target
+# Also restore after sleep/hibernate
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+"""
 
 
 def load_config():
@@ -171,12 +196,18 @@ def require_device():
 
 # ── HID communication ─────────────────────────────────────────────────────────
 
+def _self_path():
+    """Resolve the full path to this script (for use in sudo hints)."""
+    return str(Path(sys.argv[0]).resolve())
+
+
 def _permission_error(dev_path):
+    self_path = _self_path()
     print(f"Error: Permission denied accessing {dev_path}", file=sys.stderr)
     print("", file=sys.stderr)
     print("Fix options:", file=sys.stderr)
-    print("  1. Run with sudo:  sudo kbd-rgb ...", file=sys.stderr)
-    print("  2. Install udev rule:  sudo kbd-rgb setup", file=sys.stderr)
+    print(f"  1. Run with sudo:  sudo {self_path} ...", file=sys.stderr)
+    print(f"  2. Install udev rule:  sudo {self_path} install", file=sys.stderr)
     print("     Then log out and back in (or reboot).", file=sys.stderr)
     sys.exit(1)
 
@@ -305,8 +336,15 @@ def cmd_presets():
         print(f"  {name:16s} {hex_color}  rgb({p['r']}, {p['g']}, {p['b']})  intensity={p.get('intensity', 255)}")
 
 
-def cmd_setup():
-    """Install the udev rule for non-root access."""
+def _udevadm_path():
+    return shutil.which("udevadm") or "/usr/bin/udevadm"
+
+
+def _systemctl_path():
+    return shutil.which("systemctl") or "/usr/bin/systemctl"
+
+
+def _build_udev_rule_content():
     rule_lines = []
     for vid, pid in KNOWN_DEVICES:
         rule_lines.append(
@@ -314,27 +352,101 @@ def cmd_setup():
             f'ATTRS{{idProduct}}=="{pid.lower()}", '
             f'MODE="0660", TAG+="uaccess"'
         )
-    rule_content = (
+    return (
         "# udev rule for asus-kbd-rgb: allow logged-in users to control keyboard RGB\n"
-        + "\n".join(rule_lines) + "\n"
+        + "\n".join(rule_lines)
+        + "\n"
     )
 
-    rule_path = Path("/etc/udev/rules.d/90-asus-kbd-rgb.rules")
 
+def cmd_install(with_service=False):
+    """Install binary + udev rule (+ optional systemd restore service)."""
     if os.geteuid() != 0:
-        print("Error: 'setup' must be run as root.", file=sys.stderr)
-        print("  sudo kbd-rgb setup", file=sys.stderr)
+        self_path = _self_path()
+        print("Error: 'install' must be run as root.", file=sys.stderr)
+        print(f"  sudo {self_path} install", file=sys.stderr)
         sys.exit(1)
 
-    rule_path.write_text(rule_content)
-    print(f"Installed udev rule: {rule_path}")
+    # Install script to /usr/local/bin
+    self_path = Path(_self_path())
+    if self_path.resolve() != INSTALL_PATH.resolve():
+        shutil.copy2(str(self_path), str(INSTALL_PATH))
+        INSTALL_PATH.chmod(0o755)
+        print(f"Installed {INSTALL_PATH}")
+    else:
+        print(f"Already installed at {INSTALL_PATH}")
+    if LEGACY_INSTALL_PATH.exists():
+        try:
+            if LEGACY_INSTALL_PATH.is_symlink() or LEGACY_INSTALL_PATH.is_file():
+                LEGACY_INSTALL_PATH.unlink()
+                print(f"Removed legacy install: {LEGACY_INSTALL_PATH}")
+        except OSError as e:
+            print(f"Warning: Could not remove {LEGACY_INSTALL_PATH}: {e}")
 
-    subprocess.run(["/usr/bin/udevadm", "control", "--reload-rules"], check=False)
-    subprocess.run(["/usr/bin/udevadm", "trigger"], check=False)
-    print("udev rules reloaded.")
+    RULE_PATH.write_text(_build_udev_rule_content())
+    print(f"Installed udev rule: {RULE_PATH}")
+
+    udevadm = _udevadm_path()
+    if Path(udevadm).exists():
+        subprocess.run([udevadm, "control", "--reload-rules"], check=False)
+        subprocess.run([udevadm, "trigger"], check=False)
+        print("udev rules reloaded.")
+    else:
+        print("Warning: udevadm not found; reload udev rules manually.")
+
+    if with_service:
+        SERVICE_PATH.write_text(SERVICE_CONTENT)
+        print(f"Installed systemd service: {SERVICE_PATH}")
+        systemctl = _systemctl_path()
+        if Path(systemctl).exists():
+            subprocess.run([systemctl, "daemon-reload"], check=False)
+            subprocess.run([systemctl, "enable", "asus-kbd-rgb-restore.service"], check=False)
+            print("Enabled asus-kbd-rgb-restore.service")
+        else:
+            print("Warning: systemctl not found; enable the service manually if needed.")
+
     print("")
-    print("You may need to log out and back in (or reboot) for the rule to take effect.")
-    print("After that, you can use kbd-rgb without sudo.")
+    print("Log out and back in (or reboot) for the udev rule to take effect.")
+    print("After that, you can use 'kbd-rgb' without sudo.")
+    if with_service:
+        print("To configure persistent color, run:")
+        print("  sudo kbd-rgb set '#RRGGBB' --save")
+
+
+def cmd_setup():
+    """Backward-compatible alias for install."""
+    cmd_install(with_service=False)
+
+
+def cmd_uninstall(remove_service=False):
+    """Remove installed files."""
+    if os.geteuid() != 0:
+        self_path = _self_path()
+        print("Error: 'uninstall' must be run as root.", file=sys.stderr)
+        print(f"  sudo {self_path} uninstall", file=sys.stderr)
+        sys.exit(1)
+
+    removed_any = False
+    for path in [INSTALL_PATH, LEGACY_INSTALL_PATH, RULE_PATH]:
+        if path.exists():
+            path.unlink()
+            removed_any = True
+            print(f"Removed {path}")
+    if remove_service and SERVICE_PATH.exists():
+        systemctl = _systemctl_path()
+        if Path(systemctl).exists():
+            subprocess.run([systemctl, "disable", "--now", "asus-kbd-rgb-restore.service"], check=False)
+        SERVICE_PATH.unlink()
+        removed_any = True
+        print(f"Removed {SERVICE_PATH}")
+        if Path(systemctl).exists():
+            subprocess.run([systemctl, "daemon-reload"], check=False)
+    udevadm = _udevadm_path()
+    if Path(udevadm).exists():
+        subprocess.run([udevadm, "control", "--reload-rules"], check=False)
+        subprocess.run([udevadm, "trigger"], check=False)
+    if not removed_any:
+        print("Nothing to uninstall.")
 
 
 # ── Color parsing ──────────────────────────────────────────────────────────────
@@ -405,7 +517,9 @@ def build_parser():
             "  kbd-rgb reset                 Restore device default\n"
             "  kbd-rgb restore               Restore saved default color\n"
             "  kbd-rgb restore work          Restore 'work' preset\n"
-            "  sudo kbd-rgb setup            Install udev rule (one-time)\n"
+            "  sudo kbd-rgb install          Install binary + udev rule\n"
+            "  sudo kbd-rgb install --with-service  Also install restore service\n"
+            "  sudo kbd-rgb uninstall --with-service Remove everything\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -443,8 +557,18 @@ def build_parser():
     # colors
     sub.add_parser("colors", help="List available color names")
 
-    # setup
-    sub.add_parser("setup", help="Install udev rule for non-root access (requires sudo)")
+    # install
+    p_install = sub.add_parser("install", help="Install binary + udev rule (requires sudo)")
+    p_install.add_argument("--with-service", action="store_true",
+                           help="Also install and enable restore service")
+
+    # setup (alias)
+    sub.add_parser("setup", help="Alias for 'install' (deprecated)")
+
+    # uninstall
+    p_uninstall = sub.add_parser("uninstall", help="Remove installed files (requires sudo)")
+    p_uninstall.add_argument("--with-service", action="store_true",
+                             help="Also disable/remove restore service")
 
     return parser
 
@@ -458,8 +582,14 @@ def main():
         sys.exit(0)
 
     # Commands that don't need the device
+    if args.command == "install":
+        cmd_install(with_service=args.with_service)
+        return
     if args.command == "setup":
         cmd_setup()
+        return
+    if args.command == "uninstall":
+        cmd_uninstall(remove_service=args.with_service)
         return
     if args.command == "presets":
         cmd_presets()
