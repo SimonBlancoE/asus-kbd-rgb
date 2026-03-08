@@ -23,8 +23,11 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import struct
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # ── HID constants ──────────────────────────────────────────────────────────────
@@ -62,25 +65,46 @@ COLORS = {
 
 # ── Config ─────────────────────────────────────────────────────────────────────
 
-CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "asus-kbd-rgb"
+_xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+CONFIG_DIR = Path(_xdg if _xdg else Path.home() / ".config") / "asus-kbd-rgb"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 
 
 def load_config():
-    if CONFIG_FILE.exists():
+    if not CONFIG_FILE.exists():
+        return {}
+    try:
         with open(CONFIG_FILE) as f:
-            return json.load(f)
-    return {}
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+        return {}
+    except (json.JSONDecodeError, ValueError, OSError):
+        return {}
 
 
 def save_config(cfg):
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(cfg, f, indent=2)
-        f.write("\n")
+    # Atomic write: write to temp file, then rename
+    fd, tmp_path = tempfile.mkstemp(dir=str(CONFIG_DIR), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(cfg, f, indent=2)
+            f.write("\n")
+        os.replace(tmp_path, str(CONFIG_FILE))
+        os.chmod(str(CONFIG_FILE), 0o600)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 # ── Device detection ───────────────────────────────────────────────────────────
+
+_HIDRAW_RE = re.compile(r"^hidraw\d+$")
+
 
 def find_hidraw():
     """Auto-detect the hidraw device by scanning sysfs for known VID:PID pairs."""
@@ -93,7 +117,11 @@ def find_hidraw():
         if not uevent_path.exists():
             continue
 
-        uevent = uevent_path.read_text()
+        try:
+            uevent = uevent_path.read_text()
+        except OSError:
+            continue
+
         hid_id = ""
         for line in uevent.splitlines():
             if line.startswith("HID_ID="):
@@ -113,12 +141,14 @@ def find_hidraw():
 
         for known_vid, known_pid in KNOWN_DEVICES:
             if vid == known_vid.lstrip("0").upper() and pid == known_pid.lstrip("0").upper():
-                # Find the hidraw node under this device
                 hidraw_dir = entry / "hidraw"
                 if not hidraw_dir.exists():
                     continue
                 for hidraw_entry in hidraw_dir.iterdir():
-                    dev_path = Path("/dev") / hidraw_entry.name
+                    name = hidraw_entry.name
+                    if not _HIDRAW_RE.match(name):
+                        continue
+                    dev_path = Path("/dev") / name
                     if dev_path.exists():
                         return str(dev_path)
     return None
@@ -141,20 +171,30 @@ def require_device():
 
 # ── HID communication ─────────────────────────────────────────────────────────
 
+def _permission_error(dev_path):
+    print(f"Error: Permission denied accessing {dev_path}", file=sys.stderr)
+    print("", file=sys.stderr)
+    print("Fix options:", file=sys.stderr)
+    print("  1. Run with sudo:  sudo kbd-rgb ...", file=sys.stderr)
+    print("  2. Install udev rule:  sudo kbd-rgb setup", file=sys.stderr)
+    print("     Then log out and back in (or reboot).", file=sys.stderr)
+    sys.exit(1)
+
+
 def hid_set_feature(dev_path, report):
     """Send a HID Set Feature Report via ioctl."""
-    fd = os.open(dev_path, os.O_RDWR)
+    try:
+        fd = os.open(dev_path, os.O_RDWR)
+    except PermissionError:
+        _permission_error(dev_path)
+    except OSError as e:
+        print(f"Error: Cannot open {dev_path}: {e}", file=sys.stderr)
+        sys.exit(1)
     try:
         buf = bytearray(report)
         fcntl.ioctl(fd, HIDIOCSFEATURE, buf)
     except PermissionError:
-        print(f"Error: Permission denied accessing {dev_path}", file=sys.stderr)
-        print("", file=sys.stderr)
-        print("Fix options:", file=sys.stderr)
-        print(f"  1. Run with sudo:  sudo kbd-rgb ...", file=sys.stderr)
-        print(f"  2. Install udev rule:  sudo kbd-rgb setup", file=sys.stderr)
-        print(f"     Then log out and back in (or reboot).", file=sys.stderr)
-        sys.exit(1)
+        _permission_error(dev_path)
     except OSError as e:
         print(f"Error: ioctl failed on {dev_path}: {e}", file=sys.stderr)
         sys.exit(1)
@@ -164,16 +204,20 @@ def hid_set_feature(dev_path, report):
 
 def hid_get_feature(dev_path, report_id, size=64):
     """Read a HID Get Feature Report via ioctl."""
-    fd = os.open(dev_path, os.O_RDWR)
+    try:
+        fd = os.open(dev_path, os.O_RDWR)
+    except PermissionError:
+        _permission_error(dev_path)
+    except OSError as e:
+        print(f"Error: Cannot open {dev_path}: {e}", file=sys.stderr)
+        sys.exit(1)
     try:
         buf = bytearray(size)
         buf[0] = report_id
         fcntl.ioctl(fd, HIDIOCGFEATURE, buf)
         return bytes(buf)
     except PermissionError:
-        print(f"Error: Permission denied accessing {dev_path}", file=sys.stderr)
-        print("Run with sudo or install the udev rule (sudo kbd-rgb setup).", file=sys.stderr)
-        sys.exit(1)
+        _permission_error(dev_path)
     except OSError as e:
         print(f"Error: ioctl failed on {dev_path}: {e}", file=sys.stderr)
         sys.exit(1)
@@ -183,7 +227,7 @@ def hid_get_feature(dev_path, report_id, size=64):
 
 # ── Commands ───────────────────────────────────────────────────────────────────
 
-def cmd_set(dev, r, g, b, intensity=255):
+def cmd_set(dev, r, g, b, intensity=255, quiet=False):
     """Set keyboard color: disable autonomous mode, then send color."""
     # Disable autonomous mode
     hid_set_feature(dev, bytes([REPORT_LAMP_CONTROL, 0x00]))
@@ -195,7 +239,8 @@ def cmd_set(dev, r, g, b, intensity=255):
     cfg = load_config()
     cfg["last_color"] = {"r": r, "g": g, "b": b, "intensity": intensity}
     save_config(cfg)
-    print(f"Color set: rgb({r}, {g}, {b}) intensity={intensity}")
+    if not quiet:
+        print(f"Color set: rgb({r}, {g}, {b}) intensity={intensity}")
 
 
 def cmd_off(dev):
@@ -243,9 +288,9 @@ def cmd_restore(dev, name="default"):
             print(f"No preset named '{name}'. Use 'kbd-rgb presets' to list.", file=sys.stderr)
         sys.exit(1)
     p = presets[name]
-    cmd_set(dev, p["r"], p["g"], p["b"], p.get("intensity", 255))
+    cmd_set(dev, p["r"], p["g"], p["b"], p.get("intensity", 255), quiet=True)
     label = f"preset '{name}'" if name != "default" else "saved color"
-    print(f"Restored {label}.")
+    print(f"Restored {label}: rgb({p['r']}, {p['g']}, {p['b']})")
 
 
 def cmd_presets():
@@ -278,14 +323,14 @@ def cmd_setup():
 
     if os.geteuid() != 0:
         print("Error: 'setup' must be run as root.", file=sys.stderr)
-        print(f"  sudo kbd-rgb setup", file=sys.stderr)
+        print("  sudo kbd-rgb setup", file=sys.stderr)
         sys.exit(1)
 
     rule_path.write_text(rule_content)
     print(f"Installed udev rule: {rule_path}")
 
-    os.system("udevadm control --reload-rules")
-    os.system("udevadm trigger")
+    subprocess.run(["/usr/bin/udevadm", "control", "--reload-rules"], check=False)
+    subprocess.run(["/usr/bin/udevadm", "trigger"], check=False)
     print("udev rules reloaded.")
     print("")
     print("You may need to log out and back in (or reboot) for the rule to take effect.")
@@ -314,7 +359,7 @@ def parse_color(args):
             return COLORS[name]
         print(f"Error: Unknown color '{val}'.", file=sys.stderr)
         print(f"Available colors: {', '.join(sorted(COLORS))}", file=sys.stderr)
-        print(f"Or use: #RRGGBB, or three values: R G B (0-255)", file=sys.stderr)
+        print("Or use: #RRGGBB, or three values: R G B (0-255)", file=sys.stderr)
         sys.exit(1)
     elif len(args) == 3:
         try:
@@ -330,6 +375,17 @@ def parse_color(args):
     else:
         print("Error: Specify color as '#RRGGBB', a color name, or 'R G B'.", file=sys.stderr)
         sys.exit(1)
+
+
+def _validate_intensity(value):
+    """Validate and return intensity as int in range 0-255."""
+    try:
+        v = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid integer: '{value}'")
+    if not 0 <= v <= 255:
+        raise argparse.ArgumentTypeError(f"intensity must be 0-255, got {v}")
+    return v
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────────
@@ -359,7 +415,7 @@ def build_parser():
     # set
     p_set = sub.add_parser("set", help="Set keyboard color")
     p_set.add_argument("color", nargs="+", help="Color: name, #RRGGBB, or R G B")
-    p_set.add_argument("-i", "--intensity", type=int, default=255,
+    p_set.add_argument("-i", "--intensity", type=_validate_intensity, default=255,
                        help="Intensity 0-255 (default: 255)")
     p_set.add_argument("-s", "--save", nargs="?", const="default", default=None,
                        metavar="NAME", help="Save color (optionally as named preset)")
