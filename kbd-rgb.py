@@ -76,22 +76,29 @@ INSTALL_PATH = Path("/usr/local/bin/kbd-rgb")
 LEGACY_INSTALL_PATH = Path("/usr/bin/kbd-rgb")
 RULE_PATH = Path("/etc/udev/rules.d/90-asus-kbd-rgb.rules")
 SERVICE_PATH = Path("/etc/systemd/system/asus-kbd-rgb-restore.service")
+SLEEP_HOOK_PATH = Path("/usr/lib/systemd/system-sleep/asus-kbd-rgb")
 
 SERVICE_CONTENT = """[Unit]
-Description=Restore ASUS keyboard RGB color on boot/resume
+Description=Restore ASUS keyboard RGB color on boot
 After=multi-user.target
-After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/kbd-rgb restore
-# Retry after short delay — hidraw may not be ready immediately
-ExecStartPre=/usr/bin/sleep 1
+ExecStart=/bin/sh -c '/usr/bin/sleep 1; /usr/local/bin/kbd-rgb restore'
 
 [Install]
 WantedBy=multi-user.target
-# Also restore after sleep/hibernate
-WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+"""
+
+SLEEP_HOOK_CONTENT = """#!/bin/sh
+set -eu
+
+case "${1:-}" in
+  post)
+    /usr/bin/sleep 1
+    /usr/local/bin/kbd-rgb restore || true
+    ;;
+esac
 """
 
 
@@ -201,6 +208,10 @@ def _self_path():
     return str(Path(sys.argv[0]).resolve())
 
 
+def _service_installed():
+    return SERVICE_PATH.exists()
+
+
 def _permission_error(dev_path):
     self_path = _self_path()
     print(f"Error: Permission denied accessing {dev_path}", file=sys.stderr)
@@ -209,6 +220,10 @@ def _permission_error(dev_path):
     print(f"  1. Run with sudo:  sudo {self_path} ...", file=sys.stderr)
     print(f"  2. Install udev rule:  sudo {self_path} install", file=sys.stderr)
     print("     Then log out and back in (or reboot).", file=sys.stderr)
+    if _service_installed():
+        print("", file=sys.stderr)
+        print("Note: the restore service only runs saved colors on boot/resume as root.", file=sys.stderr)
+        print("It does not grant your user direct access to hidraw devices.", file=sys.stderr)
     sys.exit(1)
 
 
@@ -347,9 +362,25 @@ def _systemctl_path():
 def _build_udev_rule_content():
     rule_lines = []
     for vid, pid in KNOWN_DEVICES:
+        vid_lower = vid.lower()
+        pid_lower = pid.lower()
+        vid_upper_short = vid.upper()
+        pid_upper_short = pid.upper()
+        vid_upper = vid.upper().rjust(8, "0")
+        pid_upper = pid.upper().rjust(8, "0")
         rule_lines.append(
-            f'KERNEL=="hidraw*", ATTRS{{idVendor}}=="{vid.lower()}", '
-            f'ATTRS{{idProduct}}=="{pid.lower()}", '
+            f'SUBSYSTEM=="hidraw", KERNEL=="hidraw*", '
+            f'ATTRS{{idVendor}}=="{vid_lower}", ATTRS{{idProduct}}=="{pid_lower}", '
+            f'MODE="0660", TAG+="uaccess"'
+        )
+        rule_lines.append(
+            f'SUBSYSTEM=="hidraw", KERNEL=="hidraw*", '
+            f'ENV{{HID_ID}}=="*:{vid_upper}:{pid_upper}", '
+            f'MODE="0660", TAG+="uaccess"'
+        )
+        rule_lines.append(
+            f'SUBSYSTEM=="hidraw", KERNEL=="hidraw*", '
+            f'KERNELS=="*:{vid_upper_short}:{pid_upper_short}.*", '
             f'MODE="0660", TAG+="uaccess"'
         )
     return (
@@ -396,7 +427,10 @@ def cmd_install(with_service=False):
 
     if with_service:
         SERVICE_PATH.write_text(SERVICE_CONTENT)
+        SLEEP_HOOK_PATH.write_text(SLEEP_HOOK_CONTENT)
+        SLEEP_HOOK_PATH.chmod(0o755)
         print(f"Installed systemd service: {SERVICE_PATH}")
+        print(f"Installed systemd sleep hook: {SLEEP_HOOK_PATH}")
         systemctl = _systemctl_path()
         if Path(systemctl).exists():
             subprocess.run([systemctl, "daemon-reload"], check=False)
@@ -409,6 +443,9 @@ def cmd_install(with_service=False):
     print("Log out and back in (or reboot) for the udev rule to take effect.")
     print("After that, you can use 'kbd-rgb' without sudo.")
     if with_service:
+        print("The service restores saved colors on boot as root.")
+        print("Resume restore is handled by a systemd-sleep hook as root.")
+        print("It does not replace the udev rule for normal user commands.")
         print("To configure persistent color, run:")
         print("  sudo kbd-rgb set '#RRGGBB' --save")
 
@@ -441,6 +478,10 @@ def cmd_uninstall(remove_service=False):
         print(f"Removed {SERVICE_PATH}")
         if Path(systemctl).exists():
             subprocess.run([systemctl, "daemon-reload"], check=False)
+    if remove_service and SLEEP_HOOK_PATH.exists():
+        SLEEP_HOOK_PATH.unlink()
+        removed_any = True
+        print(f"Removed {SLEEP_HOOK_PATH}")
     udevadm = _udevadm_path()
     if Path(udevadm).exists():
         subprocess.run([udevadm, "control", "--reload-rules"], check=False)

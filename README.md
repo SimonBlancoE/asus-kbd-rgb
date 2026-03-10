@@ -34,9 +34,10 @@ cd asus-kbd-rgb
 What this installs:
 - `/usr/local/bin/kbd-rgb`
 - `/etc/udev/rules.d/90-asus-kbd-rgb.rules`
-- Optional: `/etc/systemd/system/asus-kbd-rgb-restore.service` (`--with-service`)
+- Optional: `/etc/systemd/system/asus-kbd-rgb-restore.service` and `/usr/lib/systemd/system-sleep/asus-kbd-rgb` (`--with-service`)
 
 Then log out and back in (or reboot) once so udev permissions apply.
+The optional boot service and resume hook only restore saved colors as root; they do not replace user access via udev.
 
 ### Uninstall
 
@@ -103,8 +104,14 @@ The keyboard resets to its default color on every boot and after suspend/hiberna
 sudo kbd-rgb install --with-service
 
 # Save preferred color in root config (service runs as root)
-sudo kbd-rgb set '#ff6600' --save
+sudo /usr/local/bin/kbd-rgb set '#ff6600' --save
+
+# Test the boot restore service without rebooting
+sudo systemctl start asus-kbd-rgb-restore.service
 ```
+
+The boot service and resume hook are only for persistence. If you also want to run `kbd-rgb` as your normal user, you still need the udev rule from `kbd-rgb install` and a fresh login session.
+On systems where `sudo` does not include `/usr/local/bin` in `secure_path`, use `/usr/local/bin/kbd-rgb` explicitly for root commands.
 
 ## Permissions
 
@@ -135,6 +142,8 @@ No custom kernel modules or EC access required. Works with Secure Boot enabled.
 **"Permission denied"**
 - Run `sudo kbd-rgb install` to install the udev rule, then log out and back in
 - Or use `sudo kbd-rgb ...`
+- `--with-service` only adds boot/resume restore as root; it does not grant user access to `/dev/hidrawN`
+- If `sudo kbd-rgb ...` says `command not found`, use `sudo /usr/local/bin/kbd-rgb ...`
 
 **Color resets after suspend**
 - Install the systemd service (see [Persistence across reboots](#persistence-across-reboots))
